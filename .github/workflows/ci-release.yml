@@ -30,7 +30,7 @@ jobs:
 
   build-release:
     needs: test
-    if: startsWith(github.refs, 'refs/tags/v') || github.ref_type == 'tag'
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: windows-latest
     permissions:
       contents: write
@@ -43,6 +43,8 @@ jobs:
           python-version: "3.12"
 
       - name: Install dependencies & download Vosk model
+        env:
+          PYTHONIOENCODING: utf-8
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt PySide6 scikit-learn reportlab pyinstaller

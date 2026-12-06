@@ -46,6 +46,12 @@ def _progress_hook(block_num: int, block_size: int, total_size: int) -> None:
 
 def main() -> None:
     """Download and extract the Vosk model."""
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
     if MODEL_DIR.exists() and any(MODEL_DIR.iterdir()):
         print(f"✓ Model already exists at {MODEL_DIR}")
         print("  Skipping download.")
