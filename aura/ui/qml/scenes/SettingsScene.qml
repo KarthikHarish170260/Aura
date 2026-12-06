@@ -210,6 +210,31 @@ Item {
                         GlassSwitch { checked: appViewModel.alwaysListen; onToggled: function(c) { appViewModel.setAlwaysListen(c) } }
                     }
 
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        spacing: 6
+                        Text { text: "Speech Recognition Engine (100% Offline)"; font.pixelSize: 12; font.family: Theme.fontSans; color: Theme.textSecondary }
+                        Flow {
+                            Layout.fillWidth: true
+                            spacing: 8
+                            GlassButton {
+                                compact: true
+                                iconName: "sparkles"
+                                text: "Whisper Neural (High Accuracy)"
+                                isPrimary: appViewModel.asrEngine === "whisper"
+                                accentColor: Theme.accentPrimary
+                                onClicked: appViewModel.setAsrEngine("whisper")
+                            }
+                            GlassButton {
+                                compact: true
+                                text: "Vosk Lightweight"
+                                isPrimary: appViewModel.asrEngine === "vosk"
+                                accentColor: Theme.accentSecondary
+                                onClicked: appViewModel.setAsrEngine("vosk")
+                            }
+                        }
+                    }
+
                     RowLayout {
                         Layout.fillWidth: true
                         Text { text: "Spoken Voice Responses (TTS Audio)"; font.pixelSize: 12; font.family: Theme.fontSans; color: Theme.textSecondary; Layout.fillWidth: true }

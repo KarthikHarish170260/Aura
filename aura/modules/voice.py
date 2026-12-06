@@ -87,8 +87,10 @@ def check_wake_word(text: str, custom_wake: str = "aura") -> tuple[bool, str]:
 
 
 def clean_utterance(text: str) -> str:
-    """Strip common polite conversational filler prefixes and repair Vosk phonetic slips."""
+    """Strip common polite conversational filler prefixes, repair Vosk slips, and convert number words."""
     from aura.modules.llm_coach import normalize_vosk_asr
+    from aura.modules.siri_skills import spoken_words_to_numbers
+
     t = normalize_vosk_asr(text).strip().lower()
     prefixes = [
         r"^can you please\s+", r"^could you please\s+", r"^can you\s+", r"^could you\s+",
@@ -98,7 +100,7 @@ def clean_utterance(text: str) -> str:
     ]
     for p in prefixes:
         t = re.sub(p, "", t)
-    return t.strip()
+    return spoken_words_to_numbers(t).strip()
 
 
 def parse_command(text: str) -> Dict[str, Any]:
@@ -120,6 +122,39 @@ def parse_command(text: str) -> Dict[str, Any]:
 
     words = set(re.findall(r"\b\w+\b", text))
     raw_words = set(re.findall(r"\b\w+\b", raw))
+
+    # 0. Siri Timers & Focus Cancel (checked before generic 'cancel' keyword)
+    if any(kw in text for kw in ("cancel timer", "stop timer", "clear timer", "delete timer", "cancel my timer")):
+        return {"action": "cancel_timer"}
+    if any(kw in text for kw in ("timer status", "time left on timer", "how much time is left", "how much time left", "check timer", "remaining timer")):
+        return {"action": "timer_status"}
+    m_tmr = re.search(
+        r"(?:set\s+(?:a\s+)?)?timer\s+(?:for\s+)?(\d+)\s*(hour|hours|hr|hrs|minute|minutes|min|mins|second|seconds|sec|secs)",
+        text,
+    )
+    if not m_tmr:
+        m_tmr = re.search(
+            r"(?:set\s+(?:a\s+)?)?(\d+)\s*(hour|hours|hr|hrs|minute|minutes|min|mins|second|seconds|sec|secs)\s+timer",
+            text,
+        )
+    if m_tmr:
+        qty = int(m_tmr.group(1))
+        unit = m_tmr.group(2)
+        mult = 3600 if unit.startswith("h") else (60 if unit.startswith("m") else 1)
+        return {"action": "set_timer", "seconds": max(1, qty * mult)}
+    if any(kw in text for kw in ("stop focus", "end focus", "cancel focus", "exit focus", "finish focus")):
+        return {"action": "stop_focus"}
+
+    # 0b. Explicit Note-Taking & Word Spelling (before domain keyword rules so 'spell posture' or 'note to self drink water' aren't hijacked)
+    m_note_early = re.match(r"^(?:note to self|take a note|save a note|add a note|remember that|remember to|jot down)\b[\s,:-]*(.+)$", raw)
+    if not m_note_early:
+        m_note_early = re.match(r"^(?:note to self|take a note|save a note|add a note|remember that|remember to|jot down)\b[\s,:-]*(.+)$", text)
+    if m_note_early and m_note_early.group(1).strip():
+        return {"action": "add_note", "note": m_note_early.group(1).strip()}
+
+    m_spell_early = re.match(r"^(?:how do you spell|spell the word|spell)\s+([a-zA-Z]+)$", text)
+    if m_spell_early:
+        return {"action": "spell_word", "word": m_spell_early.group(1)}
 
     # 1. Cancel / Dismiss / Stop listening
     if any(kw in text for kw in ("cancel", "never mind", "stop listening", "dismiss", "forget it", "shut up", "be quiet", "stop speaking", "stop talking", "shush")):
@@ -182,6 +217,7 @@ def parse_command(text: str) -> Dict[str, Any]:
         "had water", "i had water", "add water", "cup of water", "glass of water", "another glass",
         "drank some water", "finished my water", "finished a glass", "had a cup", "logged a glass",
         "record water", "add a glass", "more water", "log drink", "one glass of water", "one glass",
+        "1 glass of water", "1 glass",
         "i drank a glass", "track water", "add drink", "have water", "have a water", "have a glass",
         "drinking water", "log a water", "add one glass"
     )):
@@ -287,6 +323,17 @@ def parse_command(text: str) -> Dict[str, Any]:
     # 14. Focus Sprints / Pomodoro Deep Work
     if any(kw in text for kw in ("stop focus", "end focus", "cancel focus", "exit focus", "finish focus")):
         return {"action": "stop_focus"}
+
+    # 0b. Explicit Note-Taking & Word Spelling (before domain keyword rules so 'spell posture' or 'note to self drink water' aren't hijacked)
+    m_note_early = re.match(r"^(?:note to self|take a note|save a note|add a note|remember that|remember to|jot down)\b[\s,:-]*(.+)$", raw)
+    if not m_note_early:
+        m_note_early = re.match(r"^(?:note to self|take a note|save a note|add a note|remember that|remember to|jot down)\b[\s,:-]*(.+)$", text)
+    if m_note_early and m_note_early.group(1).strip():
+        return {"action": "add_note", "note": m_note_early.group(1).strip()}
+
+    m_spell_early = re.match(r"^(?:how do you spell|spell the word|spell)\s+([a-zA-Z]+)$", text)
+    if m_spell_early:
+        return {"action": "spell_word", "word": m_spell_early.group(1)}
     m_foc = re.search(r"focus(?:\s+sprint|\s+mode|\s+session)?\s+(?:for\s+)?(\d+)\s*minute", text)
     if m_foc:
         return {"action": "start_focus", "minutes": max(5, min(120, int(m_foc.group(1))))}
@@ -366,7 +413,53 @@ def parse_command(text: str) -> Dict[str, Any]:
     if words & {"hello", "greetings"} or (raw_words & {"hello"}) or text in ("hi aura", "hi", "hey", "good morning", "good afternoon", "good evening", "hey there", "what's up") or words == {"hi"} or words == {"hey"}:
         return {"action": "greeting"}
 
-    # 21. Help & Exit
+    # 21. Siri Capabilities: Notes, System Controls, Briefing, Conversions, Math & Utilities
+    if any(kw in text for kw in ("clear my notes", "delete my notes", "erase my notes", "clear notes")):
+        return {"action": "clear_notes"}
+    if any(kw in text for kw in ("read my notes", "show my notes", "what are my notes", "what did you remember", "my notes", "list notes")) or text == "notes":
+        return {"action": "read_notes"}
+    m_note = re.match(r"^(?:note to self|take a note|save a note|add a note|remember that|remember to|jot down)\b[\s,:-]*(.+)$", raw)
+    if not m_note:
+        m_note = re.match(r"^(?:note to self|take a note|save a note|add a note|remember that|remember to|jot down)\b[\s,:-]*(.+)$", text)
+    if m_note and m_note.group(1).strip():
+        return {"action": "add_note", "note": m_note.group(1).strip()}
+
+    if any(kw in text for kw in ("battery status", "battery level", "battery percentage", "how much battery", "is my laptop charging", "check battery")) or text == "battery":
+        return {"action": "battery_status"}
+    if any(kw in text for kw in ("volume up", "turn up the volume", "turn volume up", "increase volume", "raise volume")) or text == "louder":
+        return {"action": "system_volume", "direction": "up"}
+    if any(kw in text for kw in ("volume down", "turn down the volume", "turn volume down", "decrease volume", "lower volume")) or text == "quieter":
+        return {"action": "system_volume", "direction": "down"}
+    if any(kw in text for kw in ("mute system volume", "mute speaker", "mute speakers", "mute pc")):
+        return {"action": "system_volume", "direction": "mute"}
+    if any(kw in text for kw in ("take a screenshot", "capture screen", "screen capture", "save screenshot")) or text == "screenshot":
+        return {"action": "take_screenshot"}
+    if any(kw in text for kw in ("daily briefing", "morning briefing", "my briefing", "give me a briefing", "status briefing")) or text == "briefing":
+        return {"action": "daily_briefing"}
+    if any(kw in text for kw in ("repeat that", "say that again", "what did you just say", "repeat last")) or text == "repeat":
+        return {"action": "repeat_last"}
+
+    m_spell = re.match(r"^(?:how do you spell|spell the word|spell)\s+([a-zA-Z]+)$", text)
+    if m_spell:
+        return {"action": "spell_word", "word": m_spell.group(1)}
+
+    if any(kw in text for kw in ("flip a coin", "toss a coin", "heads or tails")):
+        return {"action": "flip_coin"}
+    if any(kw in text for kw in ("roll a dice", "roll a die", "roll dice", "throw a dice")):
+        return {"action": "roll_dice"}
+    if any(kw in raw for kw in ("tell me a joke", "make me laugh", "funny joke")) or text in ("joke", "a joke"):
+        return {"action": "joke"}
+
+    from aura.modules.siri_skills import fuzzy_match_command, try_siri_math, try_unit_conversion
+
+    conv_ans = try_unit_conversion(raw)
+    if conv_ans is not None:
+        return {"action": "unit_conversion", "reply": conv_ans}
+    math_ans = try_siri_math(raw)
+    if math_ans is not None:
+        return {"action": "siri_math", "reply": math_ans}
+
+    # 22. Help & Exit
     if text in ("help", "commands", "what can you do", "voice commands", "list commands", "show commands") or text.startswith("help"):
         return {"action": "help"}
     if text in (
@@ -375,6 +468,10 @@ def parse_command(text: str) -> Dict[str, Any]:
         "exit aura", "close aura", "quit aura", "shut down aura",
     ) or text.startswith("exit ") or text.startswith("quit ") or "close application" in text or "exit application" in text:
         return {"action": "quit"}
+
+    fuzzy_cmd = fuzzy_match_command(text, cutoff=0.84)
+    if fuzzy_cmd is not None:
+        return fuzzy_cmd
 
     return {"action": "unknown"}
 
@@ -454,6 +551,8 @@ class VoiceAssistant:
         self._command_timeout_start: Optional[float] = None
         self._pending_confirmation: Optional[Dict[str, Any]] = None
         self._follow_up_after_tts: bool = False
+        self._last_spoken_text: str = ""
+        self._siri_skills: Any = None
 
         # Subscribe to UI voice command events
         self._bus.subscribe(EventType.VOICE_COMMAND, self._on_voice_command_event)
@@ -647,13 +746,28 @@ class VoiceAssistant:
 
         logger.info("VoiceAssistant stopped.")
 
+    def _get_siri_skills(self) -> Any:
+        if self._siri_skills is None:
+            from aura.modules.siri_skills import SiriSkillController
+
+            cfg_path = getattr(self._config, "_config_path", None)
+            storage_dir = Path(cfg_path).parent if cfg_path else Path(".")
+            self._siri_skills = SiriSkillController(
+                storage_dir=storage_dir,
+                speak_fn=self.speak,
+                event_bus=self._bus,
+            )
+        return self._siri_skills
+
     def speak(self, text: str) -> None:
         """Queue TTS-sanitized plain *text* for speech and pause wake listener against echo."""
+        from aura.modules.llm_coach import sanitize_for_tts
+        clean = sanitize_for_tts(text)
+        if clean:
+            self._last_spoken_text = clean
         if not self._config.get("voice", "tts_enabled"):
             logger.debug("TTS disabled — not speaking: %s", text)
             return
-        from aura.modules.llm_coach import sanitize_for_tts
-        clean = sanitize_for_tts(text)
         if clean:
             if self._wake_listener is not None:
                 self._wake_listener.set_paused(True)
@@ -1437,6 +1551,84 @@ class VoiceAssistant:
             self._bus.publish(EventType.ORB_STATE, orb_state="cyan")
             self.speak("Starting an ocular relaxation session. Look 20 feet away and blink slowly.")
             self._bus.publish(EventType.VOICE_COMMAND, **cmd)
+
+        elif action == "set_timer":
+            self._bus.publish(EventType.ORB_STATE, orb_state="cyan")
+            self.speak(self._get_siri_skills().start_timer(int(cmd.get("seconds", 60))))
+
+        elif action == "timer_status":
+            self._bus.publish(EventType.ORB_STATE, orb_state="cyan")
+            self.speak(self._get_siri_skills().timer_status())
+
+        elif action == "cancel_timer":
+            self._bus.publish(EventType.ORB_STATE, orb_state="cyan")
+            self.speak(self._get_siri_skills().cancel_timer())
+
+        elif action == "add_note":
+            self._bus.publish(EventType.ORB_STATE, orb_state="cyan")
+            self.speak(self._get_siri_skills().add_note(str(cmd.get("note", ""))))
+
+        elif action == "read_notes":
+            self._bus.publish(EventType.ORB_STATE, orb_state="cyan")
+            self.speak(self._get_siri_skills().read_notes())
+
+        elif action == "clear_notes":
+            self._bus.publish(EventType.ORB_STATE, orb_state="cyan")
+            self.speak(self._get_siri_skills().clear_notes())
+
+        elif action == "battery_status":
+            from aura.modules.siri_skills import get_battery_speech
+            self._bus.publish(EventType.ORB_STATE, orb_state="cyan")
+            self.speak(get_battery_speech())
+
+        elif action == "system_volume":
+            from aura.modules.siri_skills import adjust_system_volume
+            self._bus.publish(EventType.ORB_STATE, orb_state="cyan")
+            self.speak(adjust_system_volume(str(cmd.get("direction", "up"))))
+
+        elif action == "take_screenshot":
+            from aura.modules.siri_skills import capture_desktop_screenshot
+            self._bus.publish(EventType.ORB_STATE, orb_state="cyan")
+            self.speak(capture_desktop_screenshot())
+
+        elif action == "daily_briefing":
+            from aura.modules.siri_skills import get_battery_speech
+            now = datetime.now()
+            bat = get_battery_speech()
+            score_part = ""
+            if self._db is not None:
+                try:
+                    s = self._db.get_today_summary()
+                    goal = int(self._config.get("hydration", "daily_goal", default=8))
+                    drank = int(s.get("glasses_drunk", 0))
+                    sc = int(round(float(s.get("wellness_score", 0.0))))
+                    score_part = f" Your wellness score is {sc} out of 100, with {drank} of {goal} glasses of water logged."
+                except Exception:
+                    score_part = ""
+            self._bus.publish(EventType.ORB_STATE, orb_state="cyan")
+            self.speak(f"Good {('morning' if now.hour < 12 else ('afternoon' if now.hour < 17 else 'evening'))}. It is {now.strftime('%I:%M %p on %A, %B %d')}. {bat}{score_part}")
+
+        elif action == "repeat_last":
+            if self._last_spoken_text:
+                self.speak(self._last_spoken_text)
+            else:
+                self.speak("I haven't spoken anything yet in this session.")
+
+        elif action == "spell_word":
+            self.speak(self._get_siri_skills().spell_word(str(cmd.get("word", ""))))
+
+        elif action == "flip_coin":
+            self.speak(self._get_siri_skills().flip_coin())
+
+        elif action == "roll_dice":
+            self.speak(self._get_siri_skills().roll_dice())
+
+        elif action == "joke":
+            self.speak(self._get_siri_skills().tell_joke())
+
+        elif action in ("unit_conversion", "siri_math"):
+            self._bus.publish(EventType.ORB_STATE, orb_state="cyan")
+            self.speak(str(cmd.get("reply", "")))
 
         elif action == "cancel":
             self.interrupt_speech()

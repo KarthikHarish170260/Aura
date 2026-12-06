@@ -27,6 +27,7 @@ logs/
 *.sqlite
 *.sqlite3
 config.json
+aura_voice_notes.json
 Aura.lnk
 
 # Large Offline Speech Model (download via scripts/setup_vosk.py)

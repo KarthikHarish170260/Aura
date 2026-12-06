@@ -43,6 +43,7 @@ DEFAULT_CONFIG: Dict[str, Dict[str, Any]] = {
     "voice": {
         "enabled": True,
         "always_listen": True,
+        "asr_engine": "whisper",
         "wake_word": "aura",
         "tts_enabled": True,
         "voice_name": "Susan",
@@ -114,6 +115,7 @@ _VALIDATORS: Dict[tuple, tuple] = {
     # voice
     ("voice", "enabled"): (bool, None),
     ("voice", "always_listen"): (bool, None),
+    ("voice", "asr_engine"): (str, lambda v: v in ("whisper", "vosk")),
     ("voice", "wake_word"): (str, lambda v: len(v.strip()) > 0),
     ("voice", "tts_enabled"): (bool, None),
     ("voice", "voice_name"): (str, lambda v: len(v.strip()) > 0),

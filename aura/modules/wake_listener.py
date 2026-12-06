@@ -66,6 +66,10 @@ COMMAND_GRAMMAR = json.dumps([
     "erase all my data", "delete my data",
     "mute voice", "unmute voice", "quiet mode", "stop talking", "stop speaking", "be quiet",
     "what time is it", "what is the time", "what is the date", "what can you do",
+    "set a timer for five minutes", "timer status", "cancel timer", "stop timer",
+    "battery status", "how much battery", "volume up", "volume down", "take a screenshot",
+    "daily briefing", "morning briefing", "read my notes", "clear my notes",
+    "flip a coin", "roll a dice", "tell me a joke", "repeat that", "say that again",
     "give me a tip", "health tip", "hello", "thank you",
     "help", "cancel", "dismiss", "yes", "yes confirm", "no",
     "close application", "exit application", "close app", "quit aura", "exit", "quit",
@@ -77,6 +81,8 @@ _SINGLE_WORD_COMMANDS = frozenset({
     "break", "stretch", "dashboard", "analytics", "settings",
     "trophies", "achievements", "mute", "unmute", "yes", "no",
     "cancel", "confirm", "stop", "quit", "time", "date", "focus",
+    "battery", "screenshot", "briefing", "notes", "repeat", "joke",
+    "louder", "quieter",
 })
 
 _LEADING_WAKE_RE = re.compile(
@@ -185,6 +191,16 @@ class WakeWordListener(QThread):
         self._cmd_grammar_recognizer: Any = None
         self._cmd_recognizer: Any = None
         self._stream: Any = None
+
+        # Utterance audio capture + adaptive RMS VAD for offline Whisper refinement
+        from collections import deque
+        self._preroll: Any = deque(maxlen=3)
+        self._utt_audio: list[bytes] = []
+        self._utt_active: bool = False
+        self._voiced_chunks: int = 0
+        self._last_vad_voice_ts: float = 0.0
+        self._noise_floor_rms: float = 110.0
+        self._whisper: Any = None
 
         if self._context is not None:
             try:
@@ -417,6 +433,14 @@ class WakeWordListener(QThread):
 
         logger.info("Two-stage Vosk recognizers initialised from %s.", model_path)
 
+        if self._whisper is None and str(self._config.get("voice", "asr_engine", default="whisper")) == "whisper":
+            try:
+                from aura.modules.whisper_asr import WhisperTranscriber
+                self._whisper = WhisperTranscriber()
+                self._whisper.load_async()
+            except Exception as exc:
+                logger.debug("Whisper refinement disabled: %s", exc)
+
     def _open_stream(self) -> None:
         try:
             import sounddevice as sd  # type: ignore[import-untyped]
@@ -557,6 +581,7 @@ class WakeWordListener(QThread):
         if needs_reset:
             with self._rec_lock:
                 self._reset_recognizers_unlocked()
+            self._clear_utterance_audio()
             last_cmd_partial = ""
             last_speech_ts = 0.0
 
@@ -606,11 +631,54 @@ class WakeWordListener(QThread):
             else:
                 part_txt = json.loads(self._cmd_recognizer.PartialResult()).get("partial", "").strip()
 
+        # Adaptive RMS energy Voice Activity Detection (captures speech even when Vosk misses words)
+        vad_voiced = False
+        if len(pcm) >= 64:
+            try:
+                s_arr = np.frombuffer(pcm, dtype=np.int16)
+                if s_arr.size > 0:
+                    f_arr = s_arr.astype(np.float32)
+                    c_rms = float(np.sqrt(np.mean(f_arr * f_arr)))
+                    c_peak = float(np.max(np.abs(f_arr)))
+                    thresh = max(210.0, self._noise_floor_rms * 2.4)
+                    if c_rms > thresh and c_peak > 480.0:
+                        vad_voiced = True
+                    elif c_rms < self._noise_floor_rms * 1.6:
+                        self._noise_floor_rms = max(50.0, min(400.0, 0.96 * self._noise_floor_rms + 0.04 * c_rms))
+            except Exception:
+                vad_voiced = False
+
+        has_vosk_speech = bool(part_txt or raw_txt or gram_part or gram_final)
+
+        # Buffer raw utterance audio (with 0.75s pre-roll) for Whisper refinement
+        if self._utt_active:
+            if len(self._utt_audio) < 64:
+                self._utt_audio.append(pcm)
+            if vad_voiced or has_vosk_speech:
+                self._voiced_chunks += 1
+                self._last_vad_voice_ts = now
+        else:
+            self._preroll.append(pcm)
+            if vad_voiced or has_vosk_speech:
+                self._utt_active = True
+                self._voiced_chunks = 1
+                self._last_vad_voice_ts = now
+                self._utt_audio = list(self._preroll)
+                if not has_vosk_speech and self._whisper is not None and self._whisper.ready and self._bus is not None:
+                    self._bus.publish(
+                        EventType.VOICE_STATUS,
+                        state="listening",
+                        text="Listening...",
+                        is_partial=True,
+                    )
+
         if accepted_cmd:
             clean_cmd = self._choose_best_transcript(gram_final, raw_txt)
-            if clean_cmd:
+            has_whisper_audio = bool(self._utt_active and self._voiced_chunks >= 2 and self._whisper is not None and self._whisper.ready)
+            if clean_cmd or has_whisper_audio:
                 self._finalize_command(clean_cmd)
                 return "", 0.0
+            self._clear_utterance_audio()
         else:
             clean_part = self._choose_best_transcript(gram_part or gram_final, part_txt)
             if clean_part:
@@ -637,9 +705,23 @@ class WakeWordListener(QThread):
                             except Exception:
                                 gram_final = ""
                     candidate = self._choose_best_transcript(gram_final, final_txt) or clean_part
-                    if candidate:
+                    if candidate or (self._utt_active and self._voiced_chunks >= 2):
                         self._finalize_command(candidate)
                         return "", 0.0
+            elif (
+                self._utt_active
+                and self._whisper is not None
+                and self._whisper.ready
+                and self._last_vad_voice_ts > 0.0
+                and (now - self._last_vad_voice_ts) >= 0.85
+            ):
+                # Vosk emitted no text, but VAD captured a spoken phrase followed by silence -> transcribe via Whisper
+                if self._voiced_chunks >= 2:
+                    with self._rec_lock:
+                        self._reset_recognizers_unlocked()
+                    self._finalize_command("")
+                    return "", 0.0
+                self._clear_utterance_audio()
 
         last_cmd_partial = self._check_listening_timeouts(last_cmd_partial, last_speech_ts)
         return last_cmd_partial, last_speech_ts
@@ -731,7 +813,35 @@ class WakeWordListener(QThread):
             return True
         return words[0] in _SINGLE_WORD_COMMANDS
 
+    def _clear_utterance_audio(self) -> None:
+        self._utt_audio = []
+        self._utt_active = False
+        self._voiced_chunks = 0
+        self._last_vad_voice_ts = 0.0
+        self._preroll.clear()
+
+    def _refine_with_whisper(self, vosk_cmd: str) -> str:
+        """Re-transcribe the buffered utterance with offline Whisper and pick the best text."""
+        audio = b"".join(self._utt_audio)
+        self._clear_utterance_audio()
+        if self._whisper is None or not self._whisper.ready or not audio:
+            return vosk_cmd
+        w_text = strip_wake_word_prefix(self._whisper.transcribe(audio))
+        if not w_text:
+            return vosk_cmd
+        from aura.modules.voice import parse_command
+        if parse_command(w_text)["action"] != "unknown":
+            chosen = w_text
+        elif vosk_cmd and parse_command(vosk_cmd)["action"] != "unknown":
+            chosen = vosk_cmd
+        else:
+            chosen = w_text
+        if chosen != vosk_cmd:
+            logger.info("Whisper refined %r -> %r", vosk_cmd, chosen)
+        return chosen
+
     def _finalize_command(self, clean_cmd: str) -> None:
+        clean_cmd = self._refine_with_whisper(clean_cmd)
         if not self._is_valid_utterance(clean_cmd):
             with self._lock:
                 self._pending_reset = True

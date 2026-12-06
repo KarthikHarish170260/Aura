@@ -269,6 +269,10 @@ class AppViewModel(QObject):
     def voiceName(self) -> str:
         return str(self._config.get("voice", "voice_name", default="Susan"))
 
+    @Property(str, notify=settingsChanged)
+    def asrEngine(self) -> str:
+        return str(self._config.get("voice", "asr_engine", default="whisper"))
+
     @Property(bool, notify=settingsChanged)
     def dndMeetings(self) -> bool:
         return bool(self._config.get("context", "dnd_meetings", default=True))
@@ -568,6 +572,26 @@ class AppViewModel(QObject):
     @Slot()
     def previewVoice(self) -> None:
         self._bus.publish(EventType.VOICE_COMMAND, action="preview_voice")
+
+    @Slot(str)
+    def setAsrEngine(self, engine: str) -> None:
+        val = "vosk" if str(engine).strip().lower() == "vosk" else "whisper"
+        self._config.set("voice", "asr_engine", val)
+        self._config.save()
+        if self._voice and getattr(self._voice, "wake_listener", None) is not None:
+            wl = self._voice.wake_listener
+            if val == "vosk":
+                wl._whisper = None
+            elif wl._whisper is None:
+                try:
+                    from aura.modules.whisper_asr import WhisperTranscriber
+                    wl._whisper = WhisperTranscriber()
+                    wl._whisper.load_async()
+                except Exception:
+                    pass
+        self._settings_feedback = f"Speech engine set to {'Offline Whisper Neural' if val == 'whisper' else 'Vosk Fast'}"
+        self._bus.publish(EventType.CONFIG_CHANGED, section="voice")
+        self.settingsChanged.emit()
 
     @Slot(bool)
     def setDndMeetings(self, enable: bool) -> None:
