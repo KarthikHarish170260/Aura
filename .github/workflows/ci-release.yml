@@ -1,0 +1,62 @@
+name: Aura CI & Windows Release
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ "v*" ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt PySide6 scikit-learn reportlab pyinstaller
+
+      - name: Run pytest suite
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: pytest tests -q
+
+  build-release:
+    needs: test
+    if: startsWith(github.refs, 'refs/tags/v') || github.ref_type == 'tag'
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies & download Vosk model
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt PySide6 scikit-learn reportlab pyinstaller
+          python scripts/setup_vosk.py
+
+      - name: Build Aura.exe with PyInstaller
+        run: pyinstaller --noconfirm Aura.spec
+
+      - name: Package Windows release zip
+        shell: pwsh
+        run: |
+          Compress-Archive -Path dist/Aura/Aura.exe, dist/Aura/_internal -DestinationPath Aura-Windows-x64.zip -Force
+
+      - name: Upload GitHub Release asset
+        uses: softprops/action-gh-release@v2
+        with:
+          files: Aura-Windows-x64.zip

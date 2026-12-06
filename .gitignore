@@ -11,6 +11,8 @@ env/
 # Build & Distribution Artifacts
 build/
 dist/
+installer_output/
+release_artifacts/
 *.spec.bak
 
 # Testing & Coverage

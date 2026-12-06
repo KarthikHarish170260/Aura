@@ -2,7 +2,7 @@
 #define MyAppName "Aura"
 #define MyAppVersion "2.0.0"
 #define MyAppPublisher "Aura AI Capstone Team"
-#define MyAppURL "https://github.com/aura-wellness/aura"
+#define MyAppURL "https://github.com/KarthikHarish170260/Aura"
 #define MyAppExeName "Aura.exe"
 
 [Setup]
