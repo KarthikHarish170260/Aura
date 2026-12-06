@@ -168,6 +168,8 @@ class WakeWordListener(QThread):
         self._silence_timeout = float(silence_timeout)
 
         self._lock = threading.Lock()
+        self._rec_lock = threading.Lock()
+        self._pending_reset: bool = False
         self._stop_event = threading.Event()
         self._always_listen: bool = bool(self._config.get("voice", "always_listen", default=True))
         self._mode: str = "LISTENING" if self._always_listen else "SLEEP"
@@ -225,7 +227,7 @@ class WakeWordListener(QThread):
             self._listen_deadline = 0.0
             self._mode = "LISTENING" if self._always_listen else "SLEEP"
             self._drain_audio_queue()
-            self._reset_recognizers_unlocked()
+            self._pending_reset = True
             new_mode = "PAUSED" if (self._tts_paused or self._meeting_paused) else self._mode
         self.state_changed.emit(new_mode)
         if self._bus is not None:
@@ -247,12 +249,12 @@ class WakeWordListener(QThread):
             if now_paused:
                 self._current_energy = 0.0
                 self._drain_audio_queue()
-                self._reset_recognizers_unlocked()
+                self._pending_reset = True
                 if not was_paused:
                     emit_state = "PAUSED"
             elif was_paused and not now_paused:
                 self._drain_audio_queue()
-                self._reset_recognizers_unlocked()
+                self._pending_reset = True
                 if self._follow_up_pending:
                     self._follow_up_pending = False
                     self._mode = "LISTENING"
@@ -290,7 +292,7 @@ class WakeWordListener(QThread):
                 elif not self._meeting_paused:
                     self._mode = "LISTENING"
                     self._listen_deadline = time.monotonic() + self._silence_timeout
-                    self._reset_recognizers_unlocked()
+                    self._pending_reset = True
                     activate_now = True
             else:
                 self._follow_up_pending = False
@@ -314,7 +316,7 @@ class WakeWordListener(QThread):
             self._mode = "LISTENING"
             self._listen_deadline = time.monotonic() + self._silence_timeout
             self._drain_audio_queue()
-            self._reset_recognizers_unlocked()
+            self._pending_reset = True
 
         if play_chime:
             self._play_chime()
@@ -334,7 +336,7 @@ class WakeWordListener(QThread):
             self._listen_deadline = 0.0
             self._mode = "LISTENING" if self._always_listen else "SLEEP"
             self._drain_audio_queue()
-            self._reset_recognizers_unlocked()
+            self._pending_reset = True
             next_mode = self._mode
         self.state_changed.emit(next_mode)
         if self._bus is not None:
@@ -369,14 +371,14 @@ class WakeWordListener(QThread):
                 self._follow_up_pending = False
                 self._current_energy = 0.0
                 self._drain_audio_queue()
-                self._reset_recognizers_unlocked()
+                self._pending_reset = True
                 emit_state = "PAUSED"
                 logger.info("WakeWordListener auto-paused during active meeting call.")
             elif not now_paused and was_paused:
                 self._mode = "LISTENING" if self._always_listen else "SLEEP"
                 self._listen_deadline = 0.0
                 self._drain_audio_queue()
-                self._reset_recognizers_unlocked()
+                self._pending_reset = True
                 emit_state = self._mode
                 logger.info("WakeWordListener resumed after meeting call ended.")
 
@@ -549,6 +551,14 @@ class WakeWordListener(QThread):
             if self._tts_paused or self._meeting_paused:
                 return "", 0.0
             current_mode = self._mode
+            needs_reset = self._pending_reset
+            self._pending_reset = False
+
+        if needs_reset:
+            with self._rec_lock:
+                self._reset_recognizers_unlocked()
+            last_cmd_partial = ""
+            last_speech_ts = 0.0
 
         wake_word = str(self._config.get("voice", "wake_word", default="aura")).lower()
         now = time.monotonic()
@@ -557,16 +567,16 @@ class WakeWordListener(QThread):
             if self._wake_recognizer is None:
                 return "", 0.0
 
-            if self._wake_recognizer.AcceptWaveform(pcm):
-                res_txt = json.loads(self._wake_recognizer.Result()).get("text", "").strip().lower()
-                matched, _ = contains_wake_phrase(res_txt, wake_word)
-                if matched:
-                    self._transition_to_listening(now)
-            else:
-                part_txt = json.loads(self._wake_recognizer.PartialResult()).get("partial", "").strip().lower()
-                matched, _ = contains_wake_phrase(part_txt, wake_word)
-                if matched:
-                    self._transition_to_listening(now)
+            matched = False
+            with self._rec_lock:
+                if self._wake_recognizer.AcceptWaveform(pcm):
+                    res_txt = json.loads(self._wake_recognizer.Result()).get("text", "").strip().lower()
+                    matched, _ = contains_wake_phrase(res_txt, wake_word)
+                else:
+                    part_txt = json.loads(self._wake_recognizer.PartialResult()).get("partial", "").strip().lower()
+                    matched, _ = contains_wake_phrase(part_txt, wake_word)
+            if matched:
+                self._transition_to_listening(now)
             return "", 0.0
 
         # Stage 2: LISTENING (Dual Grammar + Free-Speech Command Capture)
@@ -575,25 +585,33 @@ class WakeWordListener(QThread):
 
         gram_final = ""
         gram_part = ""
-        if self._cmd_grammar_recognizer is not None:
-            if self._cmd_grammar_recognizer.AcceptWaveform(pcm):
-                gram_final = json.loads(self._cmd_grammar_recognizer.Result()).get("text", "").strip()
-            else:
-                gram_part = json.loads(self._cmd_grammar_recognizer.PartialResult()).get("partial", "").strip()
+        raw_txt = ""
+        part_txt = ""
+        accepted_cmd = False
+        with self._rec_lock:
+            if self._cmd_grammar_recognizer is not None:
+                if self._cmd_grammar_recognizer.AcceptWaveform(pcm):
+                    gram_final = json.loads(self._cmd_grammar_recognizer.Result()).get("text", "").strip()
+                else:
+                    gram_part = json.loads(self._cmd_grammar_recognizer.PartialResult()).get("partial", "").strip()
 
-        if self._cmd_recognizer.AcceptWaveform(pcm):
-            raw_txt = json.loads(self._cmd_recognizer.Result()).get("text", "").strip()
-            if not gram_final and self._cmd_grammar_recognizer is not None:
-                try:
-                    gram_final = json.loads(self._cmd_grammar_recognizer.FinalResult()).get("text", "").strip()
-                except Exception:
-                    gram_final = ""
+            if self._cmd_recognizer.AcceptWaveform(pcm):
+                accepted_cmd = True
+                raw_txt = json.loads(self._cmd_recognizer.Result()).get("text", "").strip()
+                if not gram_final and self._cmd_grammar_recognizer is not None:
+                    try:
+                        gram_final = json.loads(self._cmd_grammar_recognizer.FinalResult()).get("text", "").strip()
+                    except Exception:
+                        gram_final = ""
+            else:
+                part_txt = json.loads(self._cmd_recognizer.PartialResult()).get("partial", "").strip()
+
+        if accepted_cmd:
             clean_cmd = self._choose_best_transcript(gram_final, raw_txt)
             if clean_cmd:
                 self._finalize_command(clean_cmd)
                 return "", 0.0
         else:
-            part_txt = json.loads(self._cmd_recognizer.PartialResult()).get("partial", "").strip()
             clean_part = self._choose_best_transcript(gram_part or gram_final, part_txt)
             if clean_part:
                 if clean_part.lower() != last_cmd_partial.lower():
@@ -611,12 +629,13 @@ class WakeWordListener(QThread):
                         )
                 elif last_speech_ts > 0.0 and (now - last_speech_ts) >= UTTERANCE_PAUSE_SECONDS:
                     # Flush complete command on natural speech pause
-                    final_txt = json.loads(self._cmd_recognizer.FinalResult()).get("text", "").strip()
-                    if not gram_final and self._cmd_grammar_recognizer is not None:
-                        try:
-                            gram_final = json.loads(self._cmd_grammar_recognizer.FinalResult()).get("text", "").strip()
-                        except Exception:
-                            gram_final = ""
+                    with self._rec_lock:
+                        final_txt = json.loads(self._cmd_recognizer.FinalResult()).get("text", "").strip()
+                        if not gram_final and self._cmd_grammar_recognizer is not None:
+                            try:
+                                gram_final = json.loads(self._cmd_grammar_recognizer.FinalResult()).get("text", "").strip()
+                            except Exception:
+                                gram_final = ""
                     candidate = self._choose_best_transcript(gram_final, final_txt) or clean_part
                     if candidate:
                         self._finalize_command(candidate)
@@ -635,12 +654,19 @@ class WakeWordListener(QThread):
         # Natural speech pause flush when queue is quiet
         if last_cmd_partial and last_speech_ts > 0.0 and (now - last_speech_ts) >= UTTERANCE_PAUSE_SECONDS:
             flushed = ""
-            if self._cmd_recognizer is not None:
-                try:
-                    flushed = json.loads(self._cmd_recognizer.FinalResult()).get("text", "").strip()
-                except Exception:
-                    flushed = ""
-            candidate = strip_wake_word_prefix(flushed) or strip_wake_word_prefix(last_cmd_partial)
+            gram_flushed = ""
+            with self._rec_lock:
+                if self._cmd_recognizer is not None:
+                    try:
+                        flushed = json.loads(self._cmd_recognizer.FinalResult()).get("text", "").strip()
+                    except Exception:
+                        flushed = ""
+                if self._cmd_grammar_recognizer is not None:
+                    try:
+                        gram_flushed = json.loads(self._cmd_grammar_recognizer.FinalResult()).get("text", "").strip()
+                    except Exception:
+                        gram_flushed = ""
+            candidate = self._choose_best_transcript(gram_flushed, flushed) or strip_wake_word_prefix(last_cmd_partial)
             if candidate:
                 self._finalize_command(candidate)
                 return ""
@@ -648,19 +674,26 @@ class WakeWordListener(QThread):
         # 6-second auto-sleep timeout (only when not in continuous direct listening mode)
         if deadline > 0.0 and now >= deadline and not self.always_listen:
             flushed = ""
-            if self._cmd_recognizer is not None:
-                try:
-                    flushed = json.loads(self._cmd_recognizer.FinalResult()).get("text", "").strip()
-                except Exception:
-                    flushed = ""
-            candidate = strip_wake_word_prefix(flushed) or strip_wake_word_prefix(last_cmd_partial)
+            gram_flushed = ""
+            with self._rec_lock:
+                if self._cmd_recognizer is not None:
+                    try:
+                        flushed = json.loads(self._cmd_recognizer.FinalResult()).get("text", "").strip()
+                    except Exception:
+                        flushed = ""
+                if self._cmd_grammar_recognizer is not None:
+                    try:
+                        gram_flushed = json.loads(self._cmd_grammar_recognizer.FinalResult()).get("text", "").strip()
+                    except Exception:
+                        gram_flushed = ""
+            candidate = self._choose_best_transcript(gram_flushed, flushed) or strip_wake_word_prefix(last_cmd_partial)
             if candidate:
                 self._finalize_command(candidate)
                 return ""
 
             with self._lock:
                 self._mode = "SLEEP"
-                self._reset_recognizers_unlocked()
+                self._pending_reset = True
             logger.debug("WakeWordListener auto-slept after %.1fs of silence.", self._silence_timeout)
             self.state_changed.emit("SLEEP")
             if self._bus is not None:
@@ -673,7 +706,7 @@ class WakeWordListener(QThread):
         with self._lock:
             self._mode = "LISTENING"
             self._listen_deadline = now + self._silence_timeout
-            self._reset_recognizers_unlocked()
+            self._pending_reset = True
 
         logger.info("Wake word detected -> switching to Stage 2 LISTENING mode.")
         self._play_chime()
@@ -701,7 +734,7 @@ class WakeWordListener(QThread):
     def _finalize_command(self, clean_cmd: str) -> None:
         if not self._is_valid_utterance(clean_cmd):
             with self._lock:
-                self._reset_recognizers_unlocked()
+                self._pending_reset = True
             if self._bus is not None:
                 self._bus.publish(EventType.VOICE_STATUS, state="idle", text="")
             return
@@ -709,7 +742,7 @@ class WakeWordListener(QThread):
         with self._lock:
             self._mode = "LISTENING" if self._always_listen else "SLEEP"
             self._listen_deadline = 0.0
-            self._reset_recognizers_unlocked()
+            self._pending_reset = True
             next_mode = self._mode
 
         logger.info("Stage 2 command captured: %r", clean_cmd)
