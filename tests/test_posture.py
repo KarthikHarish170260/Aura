@@ -176,3 +176,41 @@ def test_cervical_load_estimation() -> None:
     assert compute_cervical_load_kg(30.0) == 18.0
     assert compute_cervical_load_kg(45.0) == 22.0
     assert compute_cervical_load_kg(60.0) == 27.0
+
+
+def test_posture_ema_smoothing_and_outlier_rejection(tmp_path) -> None:
+    """Verify single-frame landmark spikes are clamped and smoothed by EMA."""
+    from aura.core.config import AuraConfig
+    from aura.core.database import DatabaseManager
+    from aura.core.events import EventBus
+    from aura.modules.posture import PostureLandmarks, PostureMonitor
+
+    pm = PostureMonitor(AuraConfig(str(tmp_path)), EventBus(), DatabaseManager(tmp_path / "p2.db"))
+    steady = PostureLandmarks(
+        nose=(0.5, 0.3),
+        ear=(0.5, 0.28),
+        shoulder=(0.5, 0.55),
+        left_shoulder=(0.35, 0.55),
+        right_shoulder=(0.65, 0.55),
+        left_ear=(0.45, 0.28),
+        right_ear=(0.55, 0.28),
+        left_eye=(0.47, 0.27),
+        right_eye=(0.53, 0.27),
+    )
+    f1, t1, s1, n1 = pm._smooth_and_clamp_metrics(steady)
+    assert t1 == 0.0
+
+    # Inject a 1-frame 45-degree shoulder tilt spike -> clamped & damped
+    spike = PostureLandmarks(
+        nose=(0.5, 0.3),
+        ear=(0.5, 0.28),
+        shoulder=(0.5, 0.55),
+        left_shoulder=(0.35, 0.40),
+        right_shoulder=(0.65, 0.70),
+        left_ear=(0.45, 0.28),
+        right_ear=(0.55, 0.28),
+        left_eye=(0.47, 0.27),
+        right_eye=(0.53, 0.27),
+    )
+    f2, t2, s2, n2 = pm._smooth_and_clamp_metrics(spike)
+    assert t2 < 3.0

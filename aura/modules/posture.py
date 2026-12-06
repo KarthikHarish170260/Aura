@@ -323,6 +323,9 @@ class PostureMonitor:
         # Real-time computer vision preview & adaptive baseline
         self._auto_baseline: Optional[Dict[str, float]] = None
         self._last_landmarks: Optional[PostureLandmarks] = None
+        self._smoothed_metrics: Optional[Dict[str, float]] = None
+        self._missed_person_frames: int = 0
+        self._bad_streak_frames: int = 0
         self._preview_callback: Optional[Any] = None
         self._preview_active: bool = False
         self._paused: bool = False
@@ -893,7 +896,23 @@ class PostureMonitor:
 
         if landmarks is None:
             now = time.monotonic()
+            self._missed_person_frames += 1
+            # Debounce transient 1-2 frame detection drops so status doesn't flicker to no_person
+            if not calib_active and self._missed_person_frames < 3 and self._last_landmarks is not None:
+                if preview_cb is not None and preview_active:
+                    overlay = self._draw_posture_overlay(
+                        frame,
+                        self._last_landmarks,
+                        self._status == "good",
+                        self._last_reason,
+                        None,
+                    )
+                    preview_cb(overlay, {"status": self._status, "reason": self._last_reason})
+                return
+
             self._flush_good_posture_duration(now, None)
+            self._smoothed_metrics = None
+            self._bad_streak_frames = 0
             self._status = "no_person"
             self._last_reason = "No person in frame"
             self._publish_status("no_person", reason=self._last_reason)
@@ -908,6 +927,7 @@ class PostureMonitor:
                 preview_cb(overlay, {"status": "no_person", "reason": "No person in frame"})
             return
 
+        self._missed_person_frames = 0
         now = time.monotonic()
 
         # Handle active non-blocking guided calibration inside monitor loop
@@ -955,26 +975,43 @@ class PostureMonitor:
         baseline = self._get_effective_baseline(landmarks)
         threshold = self._config.get("posture", "alert_threshold_angle", default=15.0)
 
-        posture_good, diagnosis = diagnose_posture(
-            forward_angle=landmarks.forward_angle,
-            shoulder_tilt=landmarks.shoulder_tilt,
+        # Temporal EMA smoothing + outlier clamping to eliminate single-frame MediaPipe/Haar jitter
+        s_fwd, s_tilt, s_scale, s_neck = self._smooth_and_clamp_metrics(landmarks)
+
+        raw_good, raw_diagnosis = diagnose_posture(
+            forward_angle=s_fwd,
+            shoulder_tilt=s_tilt,
             baseline_forward=baseline["forward_angle"],
             baseline_tilt=baseline["shoulder_tilt"],
             threshold=threshold,
-            head_scale=landmarks.head_scale,
+            head_scale=s_scale,
             baseline_scale=baseline.get("head_scale"),
-            scale_threshold_pct=0.14,
-            neck_height=landmarks.neck_height,
+            scale_threshold_pct=0.22,
+            neck_height=s_neck,
             baseline_neck=baseline.get("neck_height"),
-            neck_drop_pct=0.18,
+            neck_drop_pct=0.22,
         )
 
+        # Hysteresis: require 2 consecutive bad frames before flipping from good -> bad
+        if raw_good:
+            self._bad_streak_frames = 0
+            posture_good = True
+            diagnosis = "Good Posture"
+        else:
+            self._bad_streak_frames += 1
+            if self._status == "good" and self._bad_streak_frames < 2:
+                posture_good = True
+                diagnosis = "Good Posture"
+            else:
+                posture_good = False
+                diagnosis = raw_diagnosis
+
         # Compute quantitative screen proximity, cervical load & ML classifier confidence
-        base_scale = max(0.01, float(baseline.get("head_scale") or landmarks.head_scale or 0.1))
-        scale_ratio = landmarks.head_scale / base_scale
-        distance_pct = int(round(scale_ratio * 100))
-        distance_ratio = round(max(0.15, min(1.0, 0.6 - max(0.0, scale_ratio - 1.0) * 1.5)), 2)
-        neck_load_kg = compute_cervical_load_kg(landmarks.forward_angle)
+        base_scale = max(0.01, float(baseline.get("head_scale") or s_scale or 0.1))
+        scale_ratio = s_scale / base_scale
+        distance_pct = max(40, min(250, int(round(scale_ratio * 100))))
+        distance_ratio = round(max(0.15, min(1.0, 0.6 - max(0.0, scale_ratio - 1.0) * 1.3)), 2)
+        neck_load_kg = compute_cervical_load_kg(s_fwd)
 
         ml_trained = bool(self._classifier and getattr(self._classifier, "is_trained", False))
         ml_confidence = 1.0
@@ -1011,9 +1048,9 @@ class PostureMonitor:
                 {
                     "status": "good" if posture_good else "bad",
                     "reason": diagnosis,
-                    "forward_angle": landmarks.forward_angle,
-                    "shoulder_tilt": landmarks.shoulder_tilt,
-                    "head_scale": landmarks.head_scale,
+                    "forward_angle": round(s_fwd, 1),
+                    "shoulder_tilt": round(s_tilt, 1),
+                    "head_scale": s_scale,
                     "distance_ratio": distance_ratio,
                     "distance_pct": distance_pct,
                     "neck_load_kg": neck_load_kg,
@@ -1042,8 +1079,8 @@ class PostureMonitor:
             self._status = "good"
             self._publish_status(
                 "good",
-                forward_angle=landmarks.forward_angle,
-                shoulder_tilt=landmarks.shoulder_tilt,
+                forward_angle=round(s_fwd, 1),
+                shoulder_tilt=round(s_tilt, 1),
                 distance_ratio=distance_ratio,
                 distance_pct=distance_pct,
                 neck_load_kg=neck_load_kg,
@@ -1083,8 +1120,8 @@ class PostureMonitor:
             self._status = "bad"
             self._publish_status(
                 "bad",
-                forward_angle=landmarks.forward_angle,
-                shoulder_tilt=landmarks.shoulder_tilt,
+                forward_angle=round(s_fwd, 1),
+                shoulder_tilt=round(s_tilt, 1),
                 distance_ratio=distance_ratio,
                 distance_pct=distance_pct,
                 neck_load_kg=neck_load_kg,
@@ -1092,6 +1129,43 @@ class PostureMonitor:
                 ml_confidence=ml_confidence,
                 reason=diagnosis,
             )
+
+    def _smooth_and_clamp_metrics(self, landmarks: PostureLandmarks) -> Tuple[float, float, float, float]:
+        """Apply EMA smoothing and spike clamping to raw per-frame posture metrics."""
+        fwd = max(0.0, min(65.0, float(landmarks.forward_angle)))
+        tilt = max(0.0, min(45.0, float(landmarks.shoulder_tilt)))
+        scale = max(0.015, min(0.45, float(landmarks.head_scale)))
+        neck = max(0.02, min(0.75, float(landmarks.neck_height)))
+
+        if self._smoothed_metrics is None:
+            self._smoothed_metrics = {
+                "forward_angle": fwd,
+                "shoulder_tilt": tilt,
+                "head_scale": scale,
+                "neck_height": neck,
+            }
+            return fwd, tilt, scale, neck
+
+        prev = self._smoothed_metrics
+        # Reject extreme single-frame spikes (e.g. occluded shoulder jumping +30 deg in 1 frame)
+        if abs(tilt - prev["shoulder_tilt"]) > 18.0:
+            tilt = prev["shoulder_tilt"] + (6.0 if tilt > prev["shoulder_tilt"] else -6.0)
+        if abs(fwd - prev["forward_angle"]) > 20.0:
+            fwd = prev["forward_angle"] + (8.0 if fwd > prev["forward_angle"] else -8.0)
+        if prev["head_scale"] > 0 and abs(scale - prev["head_scale"]) > prev["head_scale"] * 0.45:
+            scale = prev["head_scale"] * (1.15 if scale > prev["head_scale"] else 0.85)
+
+        alpha = 0.28
+        prev["forward_angle"] = (1.0 - alpha) * prev["forward_angle"] + alpha * fwd
+        prev["shoulder_tilt"] = (1.0 - alpha) * prev["shoulder_tilt"] + alpha * tilt
+        prev["head_scale"] = (1.0 - alpha) * prev["head_scale"] + alpha * scale
+        prev["neck_height"] = (1.0 - alpha) * prev["neck_height"] + alpha * neck
+        return (
+            prev["forward_angle"],
+            prev["shoulder_tilt"],
+            prev["head_scale"],
+            prev["neck_height"],
+        )
 
     def _sample_eye_fatigue(
         self,
@@ -1150,8 +1224,8 @@ class PostureMonitor:
             # Pick largest face in frame
             fx, fy, fw, fh = max(faces, key=lambda r: r[2] * r[3])
             nose = ((fx + fw * 0.5) / w_frame, (fy + fh * 0.55) / h_frame)
-            left_eye = ((fx + fw * 0.35) / w_frame, (fy + fh * 0.40) / h_frame)
-            right_eye = ((fx + fw * 0.65) / w_frame, (fy + fh * 0.40) / h_frame)
+            left_eye = ((fx + fw * 0.38) / w_frame, (fy + fh * 0.40) / h_frame)
+            right_eye = ((fx + fw * 0.62) / w_frame, (fy + fh * 0.40) / h_frame)
             left_ear = ((fx + fw * 0.15) / w_frame, (fy + fh * 0.45) / h_frame)
             right_ear = ((fx + fw * 0.85) / w_frame, (fy + fh * 0.45) / h_frame)
             left_shoulder = ((fx - fw * 0.3) / w_frame, (fy + fh * 1.5) / h_frame)
@@ -1199,8 +1273,29 @@ class PostureMonitor:
                     left_shoulder = (lm[11].x, lm[11].y)
                     right_shoulder = (lm[12].x, lm[12].y)
 
-                    ear = left_ear if (lm[7].visibility or 0) >= (lm[8].visibility or 0) else right_ear
-                    shoulder = left_shoulder if ear is left_ear else right_shoulder
+                    l_vis = float(getattr(lm[11], "visibility", 1.0) or 0.0)
+                    r_vis = float(getattr(lm[12], "visibility", 1.0) or 0.0)
+                    # If both shoulders are occluded/off-frame on laptop close-up, fall back to Haar face geometry
+                    if l_vis < _MIN_LANDMARK_VISIBILITY and r_vis < _MIN_LANDMARK_VISIBILITY:
+                        haar_lm = PostureMonitor._extract_from_haar(fallback_cascade, frame, w_frame, h_frame)
+                        if haar_lm is not None:
+                            return haar_lm
+
+                    # Use bilateral midpoints when both sides are visible to prevent head-turn false positives
+                    e_l_vis = float(getattr(lm[7], "visibility", 1.0) or 0.0)
+                    e_r_vis = float(getattr(lm[8], "visibility", 1.0) or 0.0)
+                    if e_l_vis >= _MIN_LANDMARK_VISIBILITY and e_r_vis >= _MIN_LANDMARK_VISIBILITY and l_vis >= _MIN_LANDMARK_VISIBILITY and r_vis >= _MIN_LANDMARK_VISIBILITY:
+                        ear = ((left_ear[0] + right_ear[0]) * 0.5, (left_ear[1] + right_ear[1]) * 0.5)
+                        shoulder = ((left_shoulder[0] + right_shoulder[0]) * 0.5, (left_shoulder[1] + right_shoulder[1]) * 0.5)
+                    else:
+                        ear = left_ear if e_l_vis >= e_r_vis else right_ear
+                        shoulder = left_shoulder if ear is left_ear else right_shoulder
+
+                    # If one shoulder is far off-screen, keep shoulder line level rather than reporting bogus tilt
+                    if min(l_vis, r_vis) < _MIN_LANDMARK_VISIBILITY or not (0.0 <= left_shoulder[1] <= 1.25 and 0.0 <= right_shoulder[1] <= 1.25):
+                        avg_y = left_shoulder[1] if l_vis >= r_vis else right_shoulder[1]
+                        left_shoulder = (left_shoulder[0], avg_y)
+                        right_shoulder = (right_shoulder[0], avg_y)
 
                     return PostureLandmarks(
                         nose=nose,
