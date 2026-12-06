@@ -33,7 +33,44 @@ logger = logging.getLogger(__name__)
 
 WAKE_GRAMMAR = json.dumps(["aura", "hey aura", "[unk]"])
 SILENCE_TIMEOUT_SECONDS = 6.0
-UTTERANCE_PAUSE_SECONDS = 0.85
+UTTERANCE_PAUSE_SECONDS = 1.05
+
+COMMAND_GRAMMAR = json.dumps([
+    "aura", "hey aura",
+    "check my posture", "how is my posture", "posture check", "posture status", "am i slouching",
+    "am i too close", "check distance", "calibrate posture", "set baseline", "ghost baseline",
+    "start posture", "stop posture",
+    "open camera", "close camera", "start camera", "stop camera", "show camera", "hide camera",
+    "turn on camera", "turn off camera",
+    "log water", "drink water", "drank water", "had water", "have water", "glass of water",
+    "log a glass of water", "log two hundred fifty ml of water", "log five hundred ml of water",
+    "how much water", "water status", "snooze water", "start hydration", "stop hydration",
+    "take a break", "start break", "break now", "eye break", "rest my eyes", "snooze break",
+    "break status", "ocular relax",
+    "start stretch", "desk stretch", "open stretch",
+    "open dashboard", "dashboard", "go home",
+    "open posture", "posture studio",
+    "open hydration", "show hydration",
+    "open breaks", "show breaks",
+    "open analytics", "analytics", "show charts",
+    "open achievements", "open trophies", "trophies",
+    "open settings", "settings",
+    "dark mode", "light mode", "mini mode", "mini hud",
+    "minimize to tray", "run in background", "restore window", "show window",
+    "start focus", "focus sprint", "stop focus", "end focus",
+    "how are my eyes", "eye strain", "neck load", "cervical load",
+    "wellness score", "wellness summary", "how am i doing", "score breakdown",
+    "export report", "export pdf",
+    "enable do not disturb", "disable do not disturb", "turn on dnd", "turn off dnd",
+    "toggle two d", "low graphics mode",
+    "erase all my data", "delete my data",
+    "mute voice", "unmute voice", "quiet mode", "stop talking", "stop speaking", "be quiet",
+    "what time is it", "what is the time", "what is the date", "what can you do",
+    "give me a tip", "health tip", "hello", "thank you",
+    "help", "cancel", "dismiss", "yes", "yes confirm", "no",
+    "close application", "exit application", "close app", "quit aura", "exit", "quit",
+    "[unk]",
+])
 
 _SINGLE_WORD_COMMANDS = frozenset({
     "help", "status", "posture", "water", "hydrate", "hydration",
@@ -143,6 +180,7 @@ class WakeWordListener(QThread):
         self._audio_queue: queue.Queue[bytes] = queue.Queue()
         self._model: Any = None
         self._wake_recognizer: Any = None
+        self._cmd_grammar_recognizer: Any = None
         self._cmd_recognizer: Any = None
         self._stream: Any = None
 
@@ -368,7 +406,9 @@ class WakeWordListener(QThread):
             self._model = Model(str(model_path))
             # Stage 1: Grammar-constrained low-CPU wake-word recognizer
             self._wake_recognizer = KaldiRecognizer(self._model, 16000, WAKE_GRAMMAR)
-            # Stage 2: Full-vocabulary command & general-knowledge recognizer
+            # Stage 2A: High-precision command grammar recognizer
+            self._cmd_grammar_recognizer = KaldiRecognizer(self._model, 16000, COMMAND_GRAMMAR)
+            # Stage 2B: Full-vocabulary recognizer for open-ended knowledge questions
             self._cmd_recognizer = KaldiRecognizer(self._model, 16000)
         except Exception as exc:
             raise VoiceError(f"Failed to initialise Vosk recognizers: {exc}") from exc
@@ -427,12 +467,6 @@ class WakeWordListener(QThread):
                         in_listen = self._mode == "LISTENING"
                     if in_listen:
                         self.audio_energy_changed.emit(self._current_energy)
-
-                    if peak > 300:
-                        gain = min(1.5, 16000.0 / max(300.0, peak))
-                        amplified = np.clip(samples.astype(np.float32) * gain, -32768, 32767).astype(np.int16)
-                        self._audio_queue.put(amplified.tobytes())
-                        return
             except Exception:
                 pass
 
@@ -473,6 +507,37 @@ class WakeWordListener(QThread):
             self._close_stream()
             logger.info("WakeWordListener stopped.")
 
+    @staticmethod
+    def _choose_best_transcript(gram_raw: str, free_raw: str) -> str:
+        """Prefer high-precision grammar command match unless free recognizer hears an open-ended question."""
+        free_clean = strip_wake_word_prefix(free_raw)
+        if not gram_raw:
+            return free_clean
+
+        unk_count = len(re.findall(r"\[unk\]", gram_raw))
+        gram_no_unk = re.sub(r"\s+", " ", re.sub(r"\[unk\]", " ", gram_raw)).strip()
+        gram_clean = strip_wake_word_prefix(gram_no_unk)
+
+        if free_clean:
+            low_free = free_clean.lower()
+            open_q_prefixes = (
+                "what is ", "what are ", "explain ", "define ", "why ", "who ",
+                "how does ", "how do ", "calculate ", "compute ", "solve ",
+            )
+            if any(low_free.startswith(p) for p in open_q_prefixes):
+                from aura.modules.voice import parse_command
+                if parse_command(free_clean)["action"] == "unknown":
+                    return free_clean
+
+        if gram_clean:
+            gram_words = gram_clean.split()
+            if unk_count <= len(gram_words):
+                from aura.modules.voice import parse_command
+                if parse_command(gram_clean)["action"] != "unknown":
+                    return gram_clean
+
+        return free_clean or gram_clean
+
     def process_pcm_chunk(
         self,
         pcm: bytes,
@@ -504,19 +569,32 @@ class WakeWordListener(QThread):
                     self._transition_to_listening(now)
             return "", 0.0
 
-        # Stage 2: LISTENING (Full-Vocabulary Command Capture)
+        # Stage 2: LISTENING (Dual Grammar + Free-Speech Command Capture)
         if self._cmd_recognizer is None:
             return last_cmd_partial, last_speech_ts
 
+        gram_final = ""
+        gram_part = ""
+        if self._cmd_grammar_recognizer is not None:
+            if self._cmd_grammar_recognizer.AcceptWaveform(pcm):
+                gram_final = json.loads(self._cmd_grammar_recognizer.Result()).get("text", "").strip()
+            else:
+                gram_part = json.loads(self._cmd_grammar_recognizer.PartialResult()).get("partial", "").strip()
+
         if self._cmd_recognizer.AcceptWaveform(pcm):
             raw_txt = json.loads(self._cmd_recognizer.Result()).get("text", "").strip()
-            clean_cmd = strip_wake_word_prefix(raw_txt)
+            if not gram_final and self._cmd_grammar_recognizer is not None:
+                try:
+                    gram_final = json.loads(self._cmd_grammar_recognizer.FinalResult()).get("text", "").strip()
+                except Exception:
+                    gram_final = ""
+            clean_cmd = self._choose_best_transcript(gram_final, raw_txt)
             if clean_cmd:
                 self._finalize_command(clean_cmd)
                 return "", 0.0
         else:
             part_txt = json.loads(self._cmd_recognizer.PartialResult()).get("partial", "").strip()
-            clean_part = strip_wake_word_prefix(part_txt)
+            clean_part = self._choose_best_transcript(gram_part or gram_final, part_txt)
             if clean_part:
                 if clean_part.lower() != last_cmd_partial.lower():
                     last_cmd_partial = clean_part
@@ -534,7 +612,12 @@ class WakeWordListener(QThread):
                 elif last_speech_ts > 0.0 and (now - last_speech_ts) >= UTTERANCE_PAUSE_SECONDS:
                     # Flush complete command on natural speech pause
                     final_txt = json.loads(self._cmd_recognizer.FinalResult()).get("text", "").strip()
-                    candidate = strip_wake_word_prefix(final_txt) or clean_part
+                    if not gram_final and self._cmd_grammar_recognizer is not None:
+                        try:
+                            gram_final = json.loads(self._cmd_grammar_recognizer.FinalResult()).get("text", "").strip()
+                        except Exception:
+                            gram_final = ""
+                    candidate = self._choose_best_transcript(gram_final, final_txt) or clean_part
                     if candidate:
                         self._finalize_command(candidate)
                         return "", 0.0
@@ -641,7 +724,7 @@ class WakeWordListener(QThread):
                 break
 
     def _reset_recognizers_unlocked(self) -> None:
-        for rec in (self._wake_recognizer, self._cmd_recognizer):
+        for rec in (self._wake_recognizer, self._cmd_grammar_recognizer, self._cmd_recognizer):
             if rec is not None:
                 try:
                     rec.Reset()

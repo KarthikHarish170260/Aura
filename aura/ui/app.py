@@ -158,6 +158,7 @@ class AuraUI:
         self._adaptive = mod_map.get("AdaptiveScheduler")
         self._stretch = mod_map.get("GuidedStretchManager")
         self._ergonomics = mod_map.get("ErgonomicReportCard")
+        self._fatigue = mod_map.get("FatigueMonitor")
         self._coach = mod_map.get("LLMCoach")
 
         # 1. Configure Qt Quick Controls Basic style & GUI application
@@ -171,6 +172,7 @@ class AuraUI:
         self._gui_dispatcher = _GuiDispatcher(self._app)
         self._notify_lock = threading.Lock()
         self._last_notify_ts: float = 0.0
+        self._last_spoken_alert_ts: float = 0.0
         self._quitting = False
 
         icon_path = Path(__file__).resolve().parent.parent.parent / "assets" / "icon.png"
@@ -374,9 +376,32 @@ class AuraUI:
         elif action in ("open_trophies", "open_achievements"):
             app_vm.navigate("achievements")
         elif action in ("open_camera", "open_posture"):
+            if action == "open_camera":
+                if self._posture:
+                    self._posture.resume()
+                    if not self._posture.is_running:
+                        self._posture.start()
+                if self._fatigue and hasattr(self._fatigue, "start") and not getattr(self._fatigue, "is_running", True):
+                    try:
+                        self._fatigue.start()
+                    except Exception:
+                        pass
             app_vm.navigate("posture")
         elif action == "close_camera":
+            if self._posture:
+                self._posture.pause()
+            if self._fatigue and hasattr(self._fatigue, "stop"):
+                try:
+                    self._fatigue.stop()
+                except Exception:
+                    pass
             app_vm.navigate("dashboard")
+        elif action == "quit":
+            threading.Thread(
+                target=lambda: (time.sleep(0.9), self.quit_application()),
+                daemon=True,
+                name="aura-voice-quit",
+            ).start()
         elif action == "minimize_background":
             self.minimize_to_background()
         elif action == "restore_window":
@@ -487,28 +512,37 @@ class AuraUI:
         msg = event.data.get("message", "")
         self._notify_user(title, msg)
 
+    def _can_speak_background_alert(self) -> bool:
+        """Throttle spoken posture/eye alerts to once every 3 minutes so Aura never nags repeatedly."""
+        now = time.monotonic()
+        with self._notify_lock:
+            if now - self._last_spoken_alert_ts < 180.0:
+                return False
+            self._last_spoken_alert_ts = now
+            return True
+
     def _handle_posture_alert(self, event: Event) -> None:
         reason = event.data.get("reason", "Slouching detected")
         msg = f"{reason}. Please sit back from the screen and align your spine."
         self._notify_user("Aura Posture Alert", msg)
         self._view_models["appViewModel"].showDesktopAlert("posture", "POSTURE ALERT — SIT UPRIGHT", msg, reason)
-        if self._voice:
-            self._voice.speak(f"Posture alert: {reason}. Please sit up straight.")
+        if self._voice and self._can_speak_background_alert():
+            self._voice.speak(f"Posture check: {reason}. Sit upright when ready.")
 
     def _handle_hydration_reminder(self, event: Event) -> None:
         msg = "Time to hydrate. Drink one 250ml glass of water to keep energy steady."
         self._notify_user("Aura Hydration Reminder", msg)
         self._view_models["appViewModel"].showDesktopAlert("hydration", "HYDRATION REMINDER", msg, "Hydration")
-        if self._voice:
-            self._voice.speak("Time to hydrate! Please drink a glass of water.")
+        if self._voice and self._can_speak_background_alert():
+            self._voice.speak("Time for a quick sip of water.")
 
     def _handle_fatigue_alert(self, event: Event) -> None:
         reason = event.data.get("reason", "Prolonged screen stare detected")
         msg = f"{reason}. Blink gently and gaze 20 feet away for a few seconds."
         self._notify_user("Aura Eye Strain Alert", msg)
         self._view_models["appViewModel"].showDesktopAlert("break", "OCULAR STRAIN ALERT", msg, reason)
-        if self._voice:
-            self._voice.speak("Eye strain alert. Blink slowly and rest your gaze into the distance.")
+        if self._voice and self._can_speak_background_alert():
+            self._voice.speak("Rest your eyes briefly and blink slowly.")
 
     def _handle_break_reminder(self, event: Event) -> None:
         b_type = event.data.get("break_type", "short")

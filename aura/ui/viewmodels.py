@@ -265,6 +265,10 @@ class AppViewModel(QObject):
     def ttsEnabled(self) -> bool:
         return bool(self._config.get("voice", "tts_enabled", default=True))
 
+    @Property(str, notify=settingsChanged)
+    def voiceName(self) -> str:
+        return str(self._config.get("voice", "voice_name", default="Susan"))
+
     @Property(bool, notify=settingsChanged)
     def dndMeetings(self) -> bool:
         return bool(self._config.get("context", "dnd_meetings", default=True))
@@ -550,6 +554,20 @@ class AppViewModel(QObject):
         self._settings_feedback = "Voice responses active" if enable else "Voice responses muted"
         self._bus.publish(EventType.CONFIG_CHANGED, section="voice")
         self.settingsChanged.emit()
+
+    @Slot(str)
+    def setVoiceName(self, name: str) -> None:
+        clean = (name or "Susan").strip()
+        self._config.set("voice", "voice_name", clean)
+        self._config.save()
+        self._settings_feedback = f"Assistant voice switched to {clean}"
+        self._bus.publish(EventType.CONFIG_CHANGED, section="voice")
+        self.settingsChanged.emit()
+        self._bus.publish(EventType.VOICE_COMMAND, action="preview_voice")
+
+    @Slot()
+    def previewVoice(self) -> None:
+        self._bus.publish(EventType.VOICE_COMMAND, action="preview_voice")
 
     @Slot(bool)
     def setDndMeetings(self, enable: bool) -> None:

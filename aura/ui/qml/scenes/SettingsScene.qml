@@ -216,6 +216,33 @@ Item {
                         GlassSwitch { checked: appViewModel.ttsEnabled; onToggled: function(c) { appViewModel.setTtsEnabled(c) } }
                     }
 
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        spacing: 6
+                        Text { text: "Assistant Voice Persona (Windows OneCore)"; font.pixelSize: 12; font.family: Theme.fontSans; color: Theme.textSecondary }
+                        Flow {
+                            Layout.fillWidth: true
+                            spacing: 8
+                            Repeater {
+                                model: ["Susan", "Zira", "Hazel", "Mark", "George"]
+                                delegate: GlassButton {
+                                    compact: true
+                                    text: modelData
+                                    isPrimary: appViewModel.voiceName === modelData
+                                    accentColor: Theme.accentSecondary
+                                    onClicked: appViewModel.setVoiceName(modelData)
+                                }
+                            }
+                            GlassButton {
+                                compact: true
+                                isGhost: true
+                                iconName: "mic"
+                                text: "Preview"
+                                onClicked: appViewModel.previewVoice()
+                            }
+                        }
+                    }
+
                     RowLayout {
                         Layout.fillWidth: true
                         Text { text: "Local Ollama LLM Coach (" + appViewModel.llmEndpoint + ")"; font.pixelSize: 12; font.family: Theme.fontSans; color: Theme.textSecondary; Layout.fillWidth: true; elide: Text.ElideRight }

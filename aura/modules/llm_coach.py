@@ -708,28 +708,30 @@ class LLMCoach(PluginBase):
                 "Place the top third of your display at eye level 50 to 70 centimeters away. Keep thighs parallel to the floor, feet flat, and elbows near 90 degrees with neutral wrists.",
             )
 
-        if any(k in q for k in ("focus", "tired", "fatigue", "sleep", "drowsy", "energy", "pomodoro", "sprint", "score", "summary", "how am i")):
+        if any(k in q for k in ("score", "summary", "how am i")):
             if score is not None:
                 tone = "red" if score < 35 else ("amber" if score < 65 else "cyan")
                 return _resp(
                     "knowledge",
                     tone,
-                    f"Your Wellness Score is {score} out of 100 with {posture_pct}% posture alignment, {glasses} of {goal} glasses of water, and {breaks_taken} breaks. Pair 25-minute focus sprints with brief standing stretches.",
+                    f"Your Wellness Score is {score} out of 100 with {posture_pct}% posture alignment, {glasses} of {goal} glasses of water, and {breaks_taken} breaks.",
+                    follow_up=False,
                 )
+
+        if any(k in q for k in ("focus", "tired", "fatigue", "sleep", "drowsy", "energy", "pomodoro", "sprint")):
             return _resp(
                 "knowledge",
                 "cyan",
                 "Pair 25-minute deep focus blocks with a 20-second visual reset and upright nasal breathing to sustain cognitive stamina.",
+                follow_up=False,
             )
 
-        if score is not None:
-            return _resp(
-                "knowledge",
-                "cyan",
-                f"Aura is running 100 percent offline. Today's score is {score} out of 100 with {posture_pct}% aligned posture and {glasses} of {goal} glasses of water.",
-            )
-
-        return _resp("knowledge", "cyan", FALLBACK_COACHING_RESPONSES[0])
+        return _resp(
+            "clarification",
+            "cyan",
+            "I did not quite catch that. Try saying check posture, log water, take a break, open settings, or ask a question.",
+            follow_up=False,
+        )
 
     def process_copilot_turn(
         self,

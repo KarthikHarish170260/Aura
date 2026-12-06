@@ -45,6 +45,7 @@ DEFAULT_CONFIG: Dict[str, Dict[str, Any]] = {
         "always_listen": True,
         "wake_word": "aura",
         "tts_enabled": True,
+        "voice_name": "Susan",
         "push_to_talk_key": "ctrl+alt+a",
     },
     "ui": {
@@ -115,6 +116,7 @@ _VALIDATORS: Dict[tuple, tuple] = {
     ("voice", "always_listen"): (bool, None),
     ("voice", "wake_word"): (str, lambda v: len(v.strip()) > 0),
     ("voice", "tts_enabled"): (bool, None),
+    ("voice", "voice_name"): (str, lambda v: len(v.strip()) > 0),
     ("voice", "push_to_talk_key"): (str, lambda v: len(v.strip()) > 0),
     # ui
     ("ui", "theme"): (str, lambda v: v in ("dark", "light", "high_contrast", "system")),

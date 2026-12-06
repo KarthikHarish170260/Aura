@@ -122,7 +122,7 @@ def parse_command(text: str) -> Dict[str, Any]:
     raw_words = set(re.findall(r"\b\w+\b", raw))
 
     # 1. Cancel / Dismiss / Stop listening
-    if any(kw in text for kw in ("cancel", "never mind", "stop listening", "dismiss", "forget it", "shut up", "be quiet", "stop speaking")):
+    if any(kw in text for kw in ("cancel", "never mind", "stop listening", "dismiss", "forget it", "shut up", "be quiet", "stop speaking", "stop talking", "shush")):
         return {"action": "cancel"}
 
     # 2. Camera Controls (Strict order: close before open to avoid false positives)
@@ -182,10 +182,11 @@ def parse_command(text: str) -> Dict[str, Any]:
         "had water", "i had water", "add water", "cup of water", "glass of water", "another glass",
         "drank some water", "finished my water", "finished a glass", "had a cup", "logged a glass",
         "record water", "add a glass", "more water", "log drink", "one glass of water", "one glass",
-        "i drank a glass", "track water", "add drink"
+        "i drank a glass", "track water", "add drink", "have water", "have a water", "have a glass",
+        "drinking water", "log a water", "add one glass"
     )):
         return {"action": "log_water"}
-    if (words & {"water", "glass", "cup"}) and (words & {"drank", "drink", "logged", "log", "had", "finished", "plus", "another", "add"}):
+    if (words & {"water", "glass", "cup"}) and (words & {"drank", "drink", "drinking", "logged", "log", "had", "have", "finished", "plus", "another", "add"}):
         return {"action": "log_water"}
 
     m_w = re.search(r"(?:set\s+)?(?:water|hydration)\s+goal\s+(?:to\s+)?(\d+)", text)
@@ -368,7 +369,11 @@ def parse_command(text: str) -> Dict[str, Any]:
     # 21. Help & Exit
     if text in ("help", "commands", "what can you do", "voice commands", "list commands", "show commands") or text.startswith("help"):
         return {"action": "help"}
-    if text in ("exit", "quit", "close app", "stop aura", "exit aura", "close aura") or text.startswith("exit") or text.startswith("quit"):
+    if text in (
+        "exit", "quit", "close app", "close application", "exit application",
+        "quit application", "close the app", "close window", "stop aura",
+        "exit aura", "close aura", "quit aura", "shut down aura",
+    ) or text.startswith("exit ") or text.startswith("quit ") or "close application" in text or "exit application" in text:
         return {"action": "quit"}
 
     return {"action": "unknown"}
@@ -442,6 +447,7 @@ class VoiceAssistant:
 
         # Feedback prevention: mute mic during TTS playback
         self._is_speaking = False
+        self._interrupt_tts_event = threading.Event()
 
         # Active listening & confirmation gate state
         self._awaiting_command = False
@@ -485,10 +491,26 @@ class VoiceAssistant:
             self._wake_listener.schedule_follow_up(True)
         self.speak(spoken_text)
 
+    def interrupt_speech(self) -> None:
+        """Immediately cut off active SAPI5 speech and clear queued utterances."""
+        while not self._tts_queue.empty():
+            try:
+                item = self._tts_queue.get_nowait()
+                if item is None:
+                    self._tts_queue.put(None)
+                    break
+            except queue.Empty:
+                break
+        self._interrupt_tts_event.set()
+
     def _on_stage2_command(self, cmd_text: str) -> None:
+        with self._lock:
+            explicit = bool(self._awaiting_command)
+            self._awaiting_command = False
+            self._command_timeout_start = None
         threading.Thread(
             target=self._handle_command,
-            args=(cmd_text,),
+            args=(cmd_text, explicit),
             daemon=True,
             name="aura-stage2-cmd",
         ).start()
@@ -739,15 +761,8 @@ class VoiceAssistant:
                     peak = float(np.max(np.abs(samples)))
                     rms = float(np.sqrt(np.mean(samples.astype(np.float32) ** 2)))
                     norm = min(1.0, rms / 3800.0)
-                    # Exponential smoothing
+                    # Exponential smoothing (pass pure PCM to Vosk without gain jumps)
                     self._current_energy = 0.65 * self._current_energy + 0.35 * norm
-
-                    # Gentle normalization: only boost if true human speech is present (peak > 300)
-                    if peak > 300:
-                        gain = min(1.5, 16000.0 / max(300.0, peak))
-                        amplified = np.clip(samples.astype(np.float32) * gain, -32768, 32767).astype(np.int16)
-                        self._audio_queue.put(amplified.tobytes())
-                        return
             except Exception:
                 pass
 
@@ -1050,7 +1065,27 @@ class VoiceAssistant:
         self.speak(spoken)
         return turn
 
-    def _handle_command(self, text: str) -> None:
+    @staticmethod
+    def _is_intentional_query(text: str) -> bool:
+        """Return True if *text* looks like an intentional question rather than ambient background chatter."""
+        low = clean_utterance(text)
+        tokens = set(re.findall(r"\b\w+\b", low))
+        question_starters = (
+            "what ", "how ", "why ", "who ", "when ", "where ",
+            "explain ", "define ", "tell me", "calculate ", "compute ", "solve ",
+            "can you", "could you",
+        )
+        if any(low.startswith(p) for p in question_starters):
+            return True
+        domain_triggers = {
+            "weather", "news", "stock", "stocks", "bitcoin", "temperature", "forecast",
+            "mitochondria", "photosynthesis", "gravity", "relativity", "python", "sql",
+            "algorithm", "binary", "cervical", "lumbar", "ergonomic", "ergonomics",
+            "wrist", "carpal", "caffeine", "coffee",
+        }
+        return bool(tokens & domain_triggers)
+
+    def _handle_command(self, text: str, from_explicit_prompt: bool = True) -> None:
         """Parse and dispatch a recognised command or copilot knowledge query."""
         # 1. Check active confirmation gate for destructive commands (e.g., gdpr_erase_data)
         with self._lock:
@@ -1404,10 +1439,14 @@ class VoiceAssistant:
             self._bus.publish(EventType.VOICE_COMMAND, **cmd)
 
         elif action == "cancel":
-            self.speak("Cancelled.")
+            self.interrupt_speech()
             self._bus.publish(EventType.VOICE_STATUS, state="idle", text="")
 
         elif action == "unknown":
+            if not from_explicit_prompt and not self._is_intentional_query(text):
+                logger.debug("Ignoring unrecognized passive ambient speech: %r", text)
+                self._bus.publish(EventType.VOICE_STATUS, state="idle", text="")
+                return
             # Delegate general knowledge, coding, science, math & privacy guard queries to offline Copilot
             turn = self._get_copilot().process_copilot_turn(text)
             self._execute_copilot_payload(turn, text)
@@ -1464,6 +1503,7 @@ class VoiceAssistant:
     def trigger_listen(self) -> None:
         """Trigger Stage 2 command listening immediately (UI button, Orb, or hotkey)."""
         logger.info("Voice assistant listening triggered via UI/hotkey.")
+        self.interrupt_speech()
         with self._lock:
             self._awaiting_command = True
             self._command_timeout_start = time.monotonic()
@@ -1484,15 +1524,21 @@ class VoiceAssistant:
         action = event.data.get("action", "")
         text = str(event.data.get("text", "") or "").strip()
         if action == "ask" and text:
+            self.interrupt_speech()
             threading.Thread(
                 target=self._handle_command,
-                args=(text,),
+                args=(text, True),
                 daemon=True,
                 name="aura-ui-prompt",
             ).start()
+        elif action == "preview_voice":
+            self.interrupt_speech()
+            persona = str(self._config.get("voice", "voice_name", default="Susan"))
+            self.speak(f"Hello, I am {persona}, your calm offline wellness assistant.")
         elif action in ("listen", "push_to_talk", "wake"):
             self.trigger_listen()
         elif action in ("cancel", "dismiss"):
+            self.interrupt_speech()
             with self._lock:
                 self._awaiting_command = False
                 self._command_timeout_start = None
@@ -1508,8 +1554,46 @@ class VoiceAssistant:
     # TTS worker
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _select_sapi_voice(sapi_voice: Any, preferred_name: str) -> str:
+        """Select a warm Windows 11 OneCore or SAPI5 voice matching *preferred_name*."""
+        import comtypes.client  # type: ignore[import-untyped]
+
+        candidates: list[Any] = []
+        # Prefer higher-quality Windows 10/11 OneCore neural/concatenative tokens first
+        try:
+            cat = comtypes.client.CreateObject("SAPI.SpObjectTokenCategory")
+            cat.SetId(r"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Speech_OneCore\Voices", False)
+            tokens = cat.EnumerateTokens()
+            for idx in range(tokens.Count):
+                candidates.append(tokens.Item(idx))
+        except Exception:
+            pass
+
+        try:
+            legacy = sapi_voice.GetVoices()
+            for idx in range(legacy.Count):
+                candidates.append(legacy.Item(idx))
+        except Exception:
+            pass
+
+        search_order = [preferred_name, "Susan", "Zira", "Hazel", "Mark", "George"]
+        for target in search_order:
+            t_low = (target or "").strip().lower()
+            if not t_low:
+                continue
+            for tok in candidates:
+                try:
+                    desc = str(tok.GetDescription())
+                    if t_low in desc.lower():
+                        sapi_voice.Voice = tok
+                        return desc
+                except Exception:
+                    continue
+        return "System Default"
+
     def _tts_worker(self) -> None:
-        """Background thread that processes the TTS queue sequentially."""
+        """Background thread that processes the TTS queue sequentially with instant cancel."""
         import sys
 
         try:
@@ -1520,13 +1604,16 @@ class VoiceAssistant:
 
         sapi_voice = None
         engine = None
+        active_voice_pref = ""
         if sys.platform.startswith("win"):
             try:
                 import comtypes.client  # type: ignore[import-untyped]
                 sapi_voice = comtypes.client.CreateObject("SAPI.SpVoice")
-                sapi_voice.Rate = 1
-                sapi_voice.Volume = 100
-                logger.info("TTS worker initialised with direct Windows SAPI.SpVoice.")
+                sapi_voice.Rate = 0
+                sapi_voice.Volume = 92
+                active_voice_pref = str(self._config.get("voice", "voice_name", default="Susan"))
+                chosen = self._select_sapi_voice(sapi_voice, active_voice_pref)
+                logger.info("TTS worker initialised with OneCore/SAPI voice: %s", chosen)
             except Exception as exc:
                 logger.warning("Direct SAPI.SpVoice init failed (%s); falling back to pyttsx3.", exc)
                 sapi_voice = None
@@ -1535,7 +1622,7 @@ class VoiceAssistant:
             try:
                 import pyttsx3  # type: ignore[import-untyped]
                 engine = pyttsx3.init()
-                engine.setProperty("rate", 160)
+                engine.setProperty("rate", 155)
                 logger.info("TTS worker initialised with pyttsx3.")
             except Exception as exc:
                 logger.error("pyttsx3 init failed: %s — TTS disabled.", exc)
@@ -1551,22 +1638,32 @@ class VoiceAssistant:
                 # Poison pill — shut down
                 break
 
+            self._interrupt_tts_event.clear()
             try:
                 self._is_speaking = True
                 if self._wake_listener is not None:
                     self._wake_listener.set_paused(True)
                 self._bus.publish(EventType.VOICE_STATUS, state="speaking", text=text)
                 if sapi_voice is not None:
-                    # Synchronous SAPI5 Speak() blocks for exact audio duration on every call
-                    sapi_voice.Speak(text)
+                    desired_pref = str(self._config.get("voice", "voice_name", default="Susan"))
+                    if desired_pref != active_voice_pref:
+                        active_voice_pref = desired_pref
+                        self._select_sapi_voice(sapi_voice, active_voice_pref)
+                    # SVSFlagsAsync = 1: non-blocking start so WaitUntilDone can poll interrupt event
+                    sapi_voice.Speak(text, 1)
+                    while not sapi_voice.WaitUntilDone(75):
+                        if self._stop_event.is_set() or self._interrupt_tts_event.is_set():
+                            # SVSFPurgeBeforeSpeak = 2: halt audio immediately
+                            sapi_voice.Speak("", 2)
+                            break
                 elif engine is not None:
                     engine.say(text)
                     engine.runAndWait()
             except Exception:
                 logger.exception("TTS error while speaking: %r", text)
             finally:
-                # Acoustic decay delay so speaker reverberation cannot self-trigger Vosk
-                time.sleep(0.25)
+                if not self._interrupt_tts_event.is_set():
+                    time.sleep(0.22)
                 while not self._audio_queue.empty():
                     try:
                         self._audio_queue.get_nowait()
@@ -1574,7 +1671,7 @@ class VoiceAssistant:
                         break
                 self._is_speaking = False
                 with self._lock:
-                    reopen = self._follow_up_after_tts
+                    reopen = self._follow_up_after_tts and not self._interrupt_tts_event.is_set()
                     self._follow_up_after_tts = False
                     if reopen:
                         self._awaiting_command = True
