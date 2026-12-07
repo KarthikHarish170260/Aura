@@ -1072,9 +1072,13 @@ class PostureMonitor:
             self._bad_posture_start = None
             if self._good_posture_start is None:
                 self._good_posture_start = now
-            elif (now - self._good_posture_start) >= _GOOD_LOG_INTERVAL:
-                self._flush_good_posture_duration(now, landmarks)
-                self._good_posture_start = now
+            else:
+                if (now - self._good_posture_start) >= 6.0:
+                    # User corrected posture for >=6s: allow a fresh alert immediately on any new slouch episode
+                    self._last_alert_time = 0.0
+                if (now - self._good_posture_start) >= _GOOD_LOG_INTERVAL:
+                    self._flush_good_posture_duration(now, landmarks)
+                    self._good_posture_start = now
 
             self._status = "good"
             self._publish_status(

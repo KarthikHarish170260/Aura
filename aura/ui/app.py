@@ -172,7 +172,7 @@ class AuraUI:
         self._gui_dispatcher = _GuiDispatcher(self._app)
         self._notify_lock = threading.Lock()
         self._last_notify_ts: float = 0.0
-        self._last_spoken_alert_ts: float = 0.0
+        self._last_spoken_by_type: Dict[str, float] = {}
         self._quitting = False
 
         icon_path = Path(__file__).resolve().parent.parent.parent / "assets" / "icon.png"
@@ -503,6 +503,11 @@ class AuraUI:
                 winsound.MessageBeep(winsound.MB_ICONEXCLAMATION)
             except Exception:
                 pass
+            if hasattr(self, "_tray") and self._tray is not None and self._is_in_background():
+                try:
+                    self._tray.notify(title, message)
+                except Exception:
+                    pass
             send_notification(title, message)
 
         threading.Thread(target=_dispatch, daemon=True, name="aura-notify").start()
@@ -512,13 +517,30 @@ class AuraUI:
         msg = event.data.get("message", "")
         self._notify_user(title, msg)
 
-    def _can_speak_background_alert(self) -> bool:
-        """Throttle spoken posture/eye alerts to once every 3 minutes so Aura never nags repeatedly."""
+    def _is_in_background(self) -> bool:
+        """Return True when the main Studio window is hidden to tray or minimized to taskbar."""
+        if self._root_window is None:
+            return True
+        try:
+            from PySide6.QtCore import Qt
+            if not self._root_window.isVisible():
+                return True
+            if int(self._root_window.windowState()) & int(Qt.WindowState.WindowMinimized):
+                return True
+        except Exception:
+            pass
+        return False
+
+    def _can_speak_alert(self, alert_type: str) -> bool:
+        """Per-type voice alert throttle: responsive (25s) in background, gentle (120s) when open."""
         now = time.monotonic()
+        in_bg = self._is_in_background()
+        cooldown = 25.0 if (in_bg and alert_type == "posture") else (90.0 if in_bg else 120.0)
         with self._notify_lock:
-            if now - self._last_spoken_alert_ts < 180.0:
+            last_ts = self._last_spoken_by_type.get(alert_type, 0.0)
+            if last_ts > 0.0 and (now - last_ts) < cooldown:
                 return False
-            self._last_spoken_alert_ts = now
+            self._last_spoken_by_type[alert_type] = now
             return True
 
     def _handle_posture_alert(self, event: Event) -> None:
@@ -526,14 +548,14 @@ class AuraUI:
         msg = f"{reason}. Please sit back from the screen and align your spine."
         self._notify_user("Aura Posture Alert", msg)
         self._view_models["appViewModel"].showDesktopAlert("posture", "POSTURE ALERT — SIT UPRIGHT", msg, reason)
-        if self._voice and self._can_speak_background_alert():
+        if self._voice and self._can_speak_alert("posture"):
             self._voice.speak(f"Posture check: {reason}. Sit upright when ready.")
 
     def _handle_hydration_reminder(self, event: Event) -> None:
         msg = "Time to hydrate. Drink one 250ml glass of water to keep energy steady."
         self._notify_user("Aura Hydration Reminder", msg)
         self._view_models["appViewModel"].showDesktopAlert("hydration", "HYDRATION REMINDER", msg, "Hydration")
-        if self._voice and self._can_speak_background_alert():
+        if self._voice and self._can_speak_alert("hydration"):
             self._voice.speak("Time for a quick sip of water.")
 
     def _handle_fatigue_alert(self, event: Event) -> None:
@@ -541,7 +563,7 @@ class AuraUI:
         msg = f"{reason}. Blink gently and gaze 20 feet away for a few seconds."
         self._notify_user("Aura Eye Strain Alert", msg)
         self._view_models["appViewModel"].showDesktopAlert("break", "OCULAR STRAIN ALERT", msg, reason)
-        if self._voice and self._can_speak_background_alert():
+        if self._voice and self._can_speak_alert("fatigue"):
             self._voice.speak("Rest your eyes briefly and blink slowly.")
 
     def _handle_break_reminder(self, event: Event) -> None:
@@ -575,6 +597,10 @@ class AuraUI:
 
     def minimize_to_background(self) -> None:
         """Minimize window to background system tray (always runs on GUI thread)."""
+        with self._notify_lock:
+            # Clear posture voice cooldown on entering background so the next slouch always alerts immediately
+            self._last_spoken_by_type.pop("posture", None)
+
         def _hide() -> None:
             if self._root_window:
                 self._root_window.hide()

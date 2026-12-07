@@ -75,17 +75,28 @@ ApplicationWindow {
     }
 
     // -------------------------------------------------------------------------
-    // Floating Always-On-Top Desktop Popup Banner (Posture, Hydration, Breaks)
+    // Floating Always-On-Top Desktop Popup Banner (Works Even When Hidden/Minimized!)
     // -------------------------------------------------------------------------
     Window {
         id: desktopAlertWindow
+        objectName: "desktopAlertWindow"
+        transientParent: null
         visible: appViewModel.isDesktopAlertVisible
-        flags: Qt.ToolTip | Qt.WindowStaysOnTopHint | Qt.FramelessWindowHint | Qt.WindowDoesNotAcceptFocus
+        flags: Qt.Tool | Qt.WindowStaysOnTopHint | Qt.FramelessWindowHint | Qt.WindowDoesNotAcceptFocus
         color: "transparent"
         width: 480
-        height: 104
-        x: Math.round((Screen.width - width) / 2)
+        height: 108
+        x: {
+            var sw = (Qt.application.screens.length > 0) ? Qt.application.screens[0].width : Screen.width;
+            return Math.max(20, Math.round(((sw > 0 ? sw : 1920) - width) / 2));
+        }
         y: 28
+
+        onVisibleChanged: {
+            if (visible) {
+                desktopAlertWindow.raise();
+            }
+        }
 
         readonly property color bannerAccent: {
             if (appViewModel.desktopAlertType === "posture") return Theme.statusWarn;
